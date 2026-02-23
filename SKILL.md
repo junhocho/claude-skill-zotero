@@ -1,6 +1,6 @@
 ---
 name: zotero
-description: This skill should be used when searching, importing, or reviewing academic papers from Zotero. Use this skill when the user asks to review a paper (e.g., "Levine이 쓴 VLA 논문 리뷰해줘", "방금 논문 리뷰해줘"), search for papers by author/tag/keyword, or get paper metadata. The skill integrates with the paper-review skill for automatic paper analysis after import.
+description: This skill should be used when searching, importing, reviewing, or highlighting academic papers from Zotero. Use this skill when the user asks to review a paper (e.g., "Levine이 쓴 VLA 논문 리뷰해줘", "방금 논문 리뷰해줘"), search for papers by author/tag/keyword, get paper metadata, or highlight passages in Zotero PDFs (e.g., "하이라이트 해줘", "핵심 레퍼런스 하이라이트"). The skill integrates with the paper-review skill for automatic paper analysis after import.
 ---
 
 # Zotero Paper Management
@@ -41,9 +41,23 @@ User request type?
 ├─ "리뷰 완료 표시" / "Mark reviewed"
 │  └─ mark-reviewed -c citekey --rating N
 │
-└─ "메모 추가" / "Add memo/note"
-   ├─ 간단한 메모 → add-memo -c citekey "내용"
-   └─ 상세 노트 → add-note -c citekey "내용"
+├─ "메모 추가" / "Add memo/note"
+│  ├─ 간단한 메모 → add-memo -c citekey "내용"
+│  └─ 상세 노트 → add-note -c citekey "내용"
+│
+├─ "하이라이트 해줘" / "Highlight passages"
+│  ├─ 리뷰에서 호출 (paper-review → zotero) → quotes JSON 받아서 실행 → re-import
+│  └─ 독립 사용 → PDF 읽고 핵심 문장 수집 → quotes JSON 생성 → zotero_highlight.py highlight → re-import
+│
+├─ "Figure/Table 영역 annotation 해줘" / "Area annotation"
+│  └─ render-page로 페이지 렌더링 → Claude Vision으로 bounding box 좌표 판별 → area로 annotation 생성 → re-import
+│
+├─ "하이라이트 삭제해줘" / "Delete highlights"
+│  └─ zotero_annotations에서 annotation key 추출 → zotero_highlight.py delete --keys KEY1 KEY2 → re-import
+│
+└─ "중복 하이라이트 제거해줘" / "Remove duplicate highlights"
+   ├─ 먼저 dry-run → zotero_highlight.py dedup --dry-run → 중복 목록 확인
+   └─ 확인 후 실행 → zotero_highlight.py dedup → re-import
 ```
 
 **IMPORTANT:** Claude Code 환경에서는 대화형 fzf 선택이 불가능합니다. 항상 `--list`, `--first`, `--json` 같은 비대화형 옵션을 사용하세요.
@@ -120,7 +134,7 @@ python3 scripts/zotero_tool.py import -c CITEKEY
   - YAML frontmatter (title, authors, year, DOI, tags, collections)
   - All annotations (highlights, comments, images)
   - Zotero URI links for quick access
-- Automatically opens in Obsidian (unless `--no-open` specified)
+- 기본적으로 Obsidian에서 열지 않음 (`--open` 지정 시 열기)
 
 ### Import Recent Papers (Non-interactive)
 
@@ -429,6 +443,269 @@ python3 scripts/zotero_tool.py add-tag -c paper1 my-project
 python3 scripts/zotero_tool.py add-tag -c paper2 my-project
 ```
 
+## Highlight Workflow
+
+### When to Use
+
+PDF 원문에서 특정 문장들을 Zotero annotation으로 하이라이트할 때 사용. 두 가지 진입점:
+
+1. **paper-review에서 위임**: 리뷰 과정에서 인용한 문장을 하이라이트
+2. **독립 사용**: 리뷰 없이 PDF에서 직접 핵심 문장 하이라이트
+
+### Highlight 실행 절차
+
+**1단계: citekey로 PDF 경로 및 item-key 확인**
+
+`zotero_annotations/{citekey}.md` frontmatter에서:
+- `pdf-path`: PDF 경로 (`file:///` prefix 제거, `~/Zotero/storage/` 기준)
+- item-key: pdf-path URL의 `/storage/{ITEMKEY}/` 부분
+
+**2단계: quotes JSON 생성**
+
+PDF를 읽고 하이라이트할 문장을 수집하여 JSON 생성:
+
+```json
+[
+  {"text": "PDF에서 검색 가능한 정확한 원문 텍스트", "page": 3, "color": "#ffd400", "comment": "메모"},
+  ...
+]
+```
+
+**색상 팔레트:**
+
+| 색상 | hex | 용도 |
+|------|-----|------|
+| Yellow | `#ffd400` | 핵심 정의/개념 |
+| Green | `#5fb236` | 방법론/아키텍처 |
+| Blue | `#2ea8e5` | 데이터셋/스펙 |
+| Red | `#ff6666` | 한계/비판적 포인트 |
+| Purple | `#a28ae5` | 기타 주목할 사항 |
+
+**3단계: 실행**
+
+```bash
+# quotes JSON 저장
+cat > /tmp/zotero_quotes_{citekey}.json << 'EOF'
+[quotes 내용]
+EOF
+
+# 자동 실행 (토큰은 Zotero prefs.js에서 자동 탐색)
+python3 .claude/skills/zotero/scripts/zotero_highlight.py highlight \
+  --pdf-path "{pdf_path}" \
+  --item-key "{item_key}" \
+  --quotes-json /tmp/zotero_quotes_{citekey}.json
+```
+
+**동작 순서**: prefs.js에서 토큰 자동 탐색 → JS Bridge 자동 실행 → 실패 시 clipboard fallback
+
+**4단계: re-import로 Obsidian 동기화**
+
+```bash
+python3 .claude/skills/zotero/scripts/zotero_tool.py import -c {citekey}
+```
+
+> **IMPORTANT:** Zotero annotation을 변경하는 모든 작업(highlight, area, delete, dedup) 후에는 반드시 re-import하여 `zotero_annotations/{citekey}.md` 파일을 최신 상태로 갱신할 것. 이 원칙은 아래 모든 워크플로우에 동일하게 적용된다.
+
+## Area Annotation Workflow (Figure/Table 영역 선택)
+
+### When to Use
+
+PDF의 Figure, Table, Diagram 등 **비텍스트 영역**을 Zotero에 image(area) annotation으로 추가할 때 사용. 텍스트 하이라이트와 달리 bounding box rect를 지정하여 해당 영역 전체를 선택한다.
+
+### 전체 흐름 (3단계)
+
+```
+[Step 1] render-page로 해당 페이지를 PNG 렌더링
+    → Claude가 Read tool로 이미지를 보고 대상 영역의 bounding box 좌표를 시각적으로 판별
+    → --blocks 옵션으로 텍스트 블록 좌표도 참고 가능
+
+[Step 2] 좌표 확정
+    → 텍스트 블록 좌표 + 시각적 판단을 종합하여 PyMuPDF 좌표(origin=top-left, pt 단위) 결정
+    → 좌표는 x1, y1 (좌상단), x2, y2 (우하단) 형태
+
+[Step 3] area 서브커맨드로 annotation 생성
+    → 좌표 변환(y축 반전)과 JS 생성/실행을 자동 처리
+```
+
+### Step 1: 페이지 렌더링
+
+```bash
+python3 .claude/skills/zotero/scripts/zotero_highlight.py render-page \
+  --pdf-path "{pdf_path}" \
+  --page 10 \
+  --blocks
+```
+
+출력:
+- `/tmp/zotero_render_p{page}.png` — 2x 해상도 PNG (Claude Read tool로 열어볼 것)
+- stdout: JSON `{"page": 10, "page_index": 9, "width_pt": 595.28, "height_pt": 841.89, ...}`
+- stderr (`--blocks`): 텍스트 블록의 PyMuPDF 좌표 목록
+
+### Step 2: 좌표 판별
+
+Claude가 렌더링된 PNG를 Read tool로 보고:
+1. 대상 figure/table의 경계를 시각적으로 파악
+2. `--blocks` 출력의 텍스트 블록 좌표를 참고하여 정밀도 향상
+3. PyMuPDF 좌표 체계(origin=top-left, pt 단위)로 x1, y1, x2, y2 결정
+
+### Step 3: annotation 생성
+
+```bash
+python3 .claude/skills/zotero/scripts/zotero_highlight.py area \
+  --pdf-path "{pdf_path}" \
+  --item-key "{item_key}" \
+  --page 10 \
+  --rect 62 82 535 213 \
+  --padding 5 \
+  --color yellow \
+  --comment "Table 2: Latent action vs GT action ablation"
+```
+
+**파라미터:**
+- `--rect X1 Y1 X2 Y2`: PyMuPDF 좌표 (origin=top-left, pt 단위). 스크립트가 자동으로 Zotero 좌표(origin=bottom-left)로 변환
+- `--padding`: 상하좌우 여백 (pt, 기본값 5)
+- `--color`: hex 또는 이름 (yellow/green/blue/red/purple)
+- `--comment`: annotation에 붙을 코멘트
+
+**색상 가이드:**
+
+| 색상 | 용도 |
+|------|------|
+| yellow | 핵심 결과 테이블 |
+| green | 아키텍처 다이어그램 |
+| blue | 데이터셋/스펙 테이블 |
+| red | 비판적 포인트가 있는 figure |
+| purple | 기타 주목할 figure |
+
+**Step 4: re-import로 Obsidian 동기화**
+
+```bash
+python3 .claude/skills/zotero/scripts/zotero_tool.py import -c {citekey}
+```
+
+## Highlight 삭제 Workflow
+
+### 특정 Annotation 삭제
+
+`zotero_annotations/{citekey}.md`에서 삭제할 annotation의 key를 추출하여 삭제.
+
+**annotation key 추출**: `annotation=YSWR726M` 형태에서 `YSWR726M` 부분이 key.
+
+```bash
+python3 .claude/skills/zotero/scripts/zotero_highlight.py delete \
+  --item-key "{item_key}" \
+  --keys YSWR726M YJ3SFNI2 CMAJSFLB
+
+# 삭제 후 re-import
+python3 .claude/skills/zotero/scripts/zotero_tool.py import -c {citekey}
+```
+
+### 중복 Annotation 자동 제거
+
+같은 텍스트+페이지+색상의 중복 annotation을 탐지하여 제거. 가장 먼저 추가된(dateAdded 기준) annotation을 유지하고 나머지 삭제.
+
+```bash
+# 1단계: dry-run으로 중복 확인
+python3 .claude/skills/zotero/scripts/zotero_highlight.py dedup \
+  --item-key "{item_key}" \
+  --dry-run
+
+# 2단계: 확인 후 실제 삭제
+python3 .claude/skills/zotero/scripts/zotero_highlight.py dedup \
+  --item-key "{item_key}"
+
+# 3단계: re-import
+python3 .claude/skills/zotero/scripts/zotero_tool.py import -c {citekey}
+```
+
+**IMPORTANT:** dedup은 반드시 `--dry-run`으로 먼저 확인한 후 사용자에게 결과를 보여주고, 승인 받은 후 실제 삭제를 실행할 것.
+
+### Use Case 8: 리뷰 후 하이라이트 (paper-review → zotero)
+
+```
+User: "이 논문 리뷰에서 핵심 부분 하이라이트 해줘"
+
+1. paper-review가 리뷰/PDF에서 핵심 인용문 수집 → quotes JSON 생성
+2. zotero_highlight.py 실행 → Zotero PDF에 자동 annotation 생성
+3. re-import: python3 zotero_tool.py import -c {citekey}
+```
+
+### Use Case 9: 독립 하이라이트
+
+```
+User: "이 논문에서 methodology 부분 하이라이트 해줘"
+
+1. citekey로 PDF 경로 확인
+2. PDF 읽기 → 해당 부분 핵심 문장 수집 → quotes JSON 생성
+3. zotero_highlight.py 실행
+4. re-import: python3 zotero_tool.py import -c {citekey}
+```
+
+### Use Case 10: 핵심 레퍼런스 하이라이트
+
+```
+User: "이 논문 리뷰에서 핵심 레퍼런스들 하이라이트 해줘"
+
+1. 리뷰 노트에서 핵심 레퍼런스 식별
+2. PDF 원문에서 해당 레퍼런스 인용 부분 텍스트 수집 → quotes JSON
+3. zotero_highlight.py highlight 실행
+4. re-import: python3 zotero_tool.py import -c {citekey}
+```
+
+### Use Case 11: 특정 하이라이트 삭제
+
+```
+User: "이 annotation 삭제해줘" (annotation key 제공)
+
+1. zotero_annotations/{citekey}.md에서 annotation key 확인
+   (예: annotation=YSWR726M → key는 YSWR726M)
+2. frontmatter의 pdf-path에서 item-key 추출
+3. zotero_highlight.py delete --item-key {item_key} --keys YSWR726M
+4. re-import: python3 zotero_tool.py import -c {citekey}
+```
+
+### Use Case 12: 중복 하이라이트 제거
+
+```
+User: "중복 하이라이트 제거해줘" / "중복 annotation 정리해줘"
+
+1. zotero_annotations/{citekey}.md frontmatter에서 item-key 추출
+2. dry-run으로 중복 확인:
+   python3 zotero_highlight.py dedup --item-key {item_key} --dry-run
+3. 결과를 사용자에게 보여주고 승인 요청
+4. 승인 후 실제 삭제:
+   python3 zotero_highlight.py dedup --item-key {item_key}
+5. Zotero에서 re-import하여 annotation 파일 갱신:
+   python3 zotero_tool.py import -c {citekey}
+```
+
+### Use Case 13: Figure/Table 영역 annotation
+
+```
+User: "이 논문에서 Table 2 영역 annotation 해줘"
+
+1. citekey로 PDF 경로 및 item-key 확인 (zotero_annotations frontmatter)
+2. render-page로 해당 페이지 렌더링:
+   python3 zotero_highlight.py render-page --pdf-path {pdf_path} --page 10 --blocks
+3. Claude가 렌더링 이미지를 Read tool로 보고 Table 2의 bounding box 좌표 판별
+4. area 서브커맨드로 annotation 생성:
+   python3 zotero_highlight.py area --pdf-path {pdf_path} --item-key {item_key} \
+     --page 10 --rect 62 82 535 213 --padding 5 --color yellow --comment "Table 2: ..."
+5. re-import: python3 zotero_tool.py import -c {citekey}
+```
+
+### Use Case 14: 논문의 주요 Figure들 일괄 annotation
+
+```
+User: "Figure 1, 3, 5 영역 annotation 해줘"
+
+1. 각 Figure가 있는 페이지를 찾기 (PDF 텍스트 검색으로 "Figure N" 위치)
+2. 각 페이지를 render-page로 렌더링
+3. Claude Vision으로 각 figure의 bounding box 판별
+4. area 서브커맨드를 반복 실행하여 각 figure에 annotation 생성
+5. re-import: python3 zotero_tool.py import -c {citekey}
+```
+
 ## Resources
 
 ### scripts/zotero_tool.py
@@ -449,6 +726,22 @@ Main executable providing subcommands:
 
 The script requires Zotero running with Better BibTeX plugin (port 23119).
 Write operations additionally require pyzotero (`pip install pyzotero`).
+
+### scripts/zotero_highlight.py
+
+Zotero PDF annotation 관리 도구. 5개의 서브커맨드:
+
+- **`render-page`**: PDF 페이지를 PNG로 렌더링. Claude Vision이 figure/table 위치를 판별하는 데 사용. `--blocks`로 텍스트 블록 좌표도 출력. PyMuPDF 필요.
+- **`highlight`**: PDF에서 인용 문장 좌표를 찾아 하이라이트 annotation 생성. PyMuPDF 필요.
+- **`area`**: Figure/Table 등 비텍스트 영역에 image(area) annotation 생성. `--rect`로 bounding box 지정, `--padding`으로 여백 추가. PyMuPDF 필요.
+- **`delete`**: annotation key를 지정하여 특정 annotation 삭제. PyMuPDF 불필요.
+- **`dedup`**: 중복 annotation 자동 탐지/제거. `--dry-run`으로 미리보기 가능. PyMuPDF 불필요.
+
+공통 옵션:
+- `--item-key`: PDF attachment의 Zotero item key (필수)
+- `--token`: JS Bridge 인증 토큰 (없으면 prefs.js에서 자동 탐색)
+- `--clipboard`: JS 코드를 클립보드에 복사
+- `--output`: JS 코드를 파일로 저장
 
 ### references/workflow_guide.md
 

@@ -1028,7 +1028,7 @@ def cmd_import(args):
     print(f"Created: {output_file}")
 
     # Open in Obsidian
-    if not args.no_open and sys.platform == "darwin":
+    if args.open and sys.platform == "darwin":
         # Use Obsidian URI to open file in the vault
         relative_path = output_file.relative_to(VAULT_PATH)
         obsidian_uri = f"obsidian://open?vault={VAULT_NAME}&file={relative_path}"
@@ -1300,8 +1300,8 @@ def main():
                                 help='Show N most recent items (default: 20)')
     import_parser.add_argument('--select-only', action='store_true',
                                 help='Only return citekey (no import)')
-    import_parser.add_argument('--no-open', action='store_true',
-                                help="Don't open file after creation")
+    import_parser.add_argument('--open', action='store_true',
+                                help="Open file in Obsidian after creation")
     import_parser.add_argument('--first', action='store_true',
                                 help='Auto-select first result (non-interactive)')
 
