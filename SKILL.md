@@ -55,9 +55,13 @@ User request type?
 ├─ "하이라이트 삭제해줘" / "Delete highlights"
 │  └─ zotero_annotations에서 annotation key 추출 → zotero_highlight.py delete --keys KEY1 KEY2 → re-import
 │
-└─ "중복 하이라이트 제거해줘" / "Remove duplicate highlights"
-   ├─ 먼저 dry-run → zotero_highlight.py dedup --dry-run → 중복 목록 확인
-   └─ 확인 후 실행 → zotero_highlight.py dedup → re-import
+├─ "중복 하이라이트 제거해줘" / "Remove duplicate highlights"
+│  ├─ 먼저 dry-run → zotero_highlight.py dedup --dry-run → 중복 목록 확인
+│  └─ 확인 후 실행 → zotero_highlight.py dedup → re-import
+│
+└─ "겹침 하이라이트 병합해줘" / "Merge overlapping highlights"
+   ├─ dry-run → merge-overlaps --dry-run → 겹침 클러스터 확인
+   └─ 확인 후 실행 → merge-overlaps → re-import
 ```
 
 **IMPORTANT:** Claude Code 환경에서는 대화형 fzf 선택이 불가능합니다. 항상 `--list`, `--first`, `--json` 같은 비대화형 옵션을 사용하세요.
@@ -504,7 +508,24 @@ python3 .claude/skills/zotero/scripts/zotero_highlight.py highlight \
 python3 .claude/skills/zotero/scripts/zotero_tool.py import -c {citekey}
 ```
 
-> **IMPORTANT:** Zotero annotation을 변경하는 모든 작업(highlight, area, delete, dedup) 후에는 반드시 re-import하여 `zotero_annotations/{citekey}.md` 파일을 최신 상태로 갱신할 것. 이 원칙은 아래 모든 워크플로우에 동일하게 적용된다.
+**5단계: 겹침 하이라이트 자동 검사 (하이라이트 생성 후)**
+
+기존 하이라이트와 새 하이라이트가 겹칠 수 있으므로, 생성 후 자동으로 겹침 검사:
+
+```bash
+# dry-run으로 겹침 확인
+python3 .claude/skills/zotero/scripts/zotero_highlight.py merge-overlaps \
+  --pdf-path "{pdf_path}" --item-key "{item_key}" --dry-run
+
+# 겹침이 있으면 사용자에게 보여주고 승인 후 실행
+python3 .claude/skills/zotero/scripts/zotero_highlight.py merge-overlaps \
+  --pdf-path "{pdf_path}" --item-key "{item_key}"
+
+# 병합 후 re-import
+python3 .claude/skills/zotero/scripts/zotero_tool.py import -c {citekey}
+```
+
+> **IMPORTANT:** Zotero annotation을 변경하는 모든 작업(highlight, area, delete, dedup, merge-overlaps) 후에는 반드시 re-import하여 `zotero_annotations/{citekey}.md` 파일을 최신 상태로 갱신할 것. 이 원칙은 아래 모든 워크플로우에 동일하게 적용된다.
 
 ## Area Annotation Workflow (Figure/Table 영역 선택)
 
@@ -706,6 +727,29 @@ User: "Figure 1, 3, 5 영역 annotation 해줘"
 5. re-import: python3 zotero_tool.py import -c {citekey}
 ```
 
+### Use Case 15: 겹침 하이라이트 병합
+
+```
+User: "겹침 하이라이트 병합해줘" / "overlapping highlight 정리해줘"
+
+1. zotero_annotations/{citekey}.md frontmatter에서 pdf-path, item-key 추출
+2. dry-run으로 겹침 확인:
+   python3 zotero_highlight.py merge-overlaps \
+     --pdf-path {pdf_path} --item-key {item_key} --dry-run
+3. 겹침 클러스터를 사용자에게 보여주고 승인 요청
+4. 승인 후 실제 병합:
+   python3 zotero_highlight.py merge-overlaps \
+     --pdf-path {pdf_path} --item-key {item_key}
+5. re-import: python3 zotero_tool.py import -c {citekey}
+```
+
+**겹침 유형:**
+- **Near-exact**: 구두점/공백 차이 ("...robot data." vs "...robot data")
+- **Containment**: 한 텍스트가 다른 텍스트를 포함 ("This dataset comprises 344..." vs "344...")
+- **Suffix-prefix**: 20자 이상 겹침, 같은 색상일 때만 (다른 색상의 인접 하이라이트는 의도적)
+
+**Cross-color 병합:** exact/containment 겹침은 색상이 달라도 병합. 최신 dateAdded의 색상을 채택 (사용자의 마지막 판단이 더 정확). dry-run 시 `[MIXED COLORS]` 태그로 표시.
+
 ## Resources
 
 ### scripts/zotero_tool.py
@@ -729,13 +773,14 @@ Write operations additionally require pyzotero (`pip install pyzotero`).
 
 ### scripts/zotero_highlight.py
 
-Zotero PDF annotation 관리 도구. 5개의 서브커맨드:
+Zotero PDF annotation 관리 도구. 6개의 서브커맨드:
 
 - **`render-page`**: PDF 페이지를 PNG로 렌더링. Claude Vision이 figure/table 위치를 판별하는 데 사용. `--blocks`로 텍스트 블록 좌표도 출력. PyMuPDF 필요.
 - **`highlight`**: PDF에서 인용 문장 좌표를 찾아 하이라이트 annotation 생성. PyMuPDF 필요.
 - **`area`**: Figure/Table 등 비텍스트 영역에 image(area) annotation 생성. `--rect`로 bounding box 지정, `--padding`으로 여백 추가. PyMuPDF 필요.
 - **`delete`**: annotation key를 지정하여 특정 annotation 삭제. PyMuPDF 불필요.
 - **`dedup`**: 중복 annotation 자동 탐지/제거. `--dry-run`으로 미리보기 가능. PyMuPDF 불필요.
+- **`merge-overlaps`**: 겹침 하이라이트 자동 탐지/병합. near-exact, containment, suffix-prefix 겹침을 감지하여 하나로 병합. `--dry-run`으로 미리보기 가능. PyMuPDF 필요.
 
 공통 옵션:
 - `--item-key`: PDF attachment의 Zotero item key (필수)

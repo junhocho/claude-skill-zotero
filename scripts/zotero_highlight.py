@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Zotero PDF annotation 관리 도구 (하이라이트/영역선택/삭제/중복제거).
+Zotero PDF annotation 관리 도구 (하이라이트/영역선택/삭제/중복제거/겹침병합).
 
 사용법:
   # 하이라이트 추가
@@ -20,6 +20,12 @@ Zotero PDF annotation 관리 도구 (하이라이트/영역선택/삭제/중복�
 
   # 중복 annotation 제거 (실제 삭제)
   python3 zotero_highlight.py dedup --item-key ABC123
+
+  # 겹침 하이라이트 병합 (dry-run)
+  python3 zotero_highlight.py merge-overlaps --pdf-path paper.pdf --item-key ABC123 --dry-run
+
+  # 겹침 하이라이트 병합 (실제 실행)
+  python3 zotero_highlight.py merge-overlaps --pdf-path paper.pdf --item-key ABC123
 
 quotes JSON 포맷:
   [{"text": "검색 문장", "page": 3, "color": "#ffd400", "comment": "메모"}, ...]
@@ -238,6 +244,235 @@ def generate_dedup_js(item_key, dry_run=False):
     return "\n".join(parts)
 
 
+def generate_detect_overlaps_js(item_key):
+    """겹침 annotation 탐지 JS 코드. 클러스터 JSON을 반환."""
+    parts = []
+    parts.append(f"var item = await Zotero.Items.getByLibraryAndKeyAsync(Zotero.Libraries.userLibraryID, '{item_key}');")
+    parts.append("if (!item) { return JSON.stringify({error: 'item not found'}); }")
+    parts.append("")
+    parts.append("var annotations = item.getAnnotations();")
+    parts.append("var highlights = [];")
+    parts.append("for (var ann of annotations) {")
+    parts.append('  if (ann.annotationType === "highlight") {')
+    parts.append("    highlights.push({")
+    parts.append("      key: ann.key,")
+    parts.append("      text: ann.annotationText,")
+    parts.append("      comment: ann.annotationComment || '',")
+    parts.append("      page: ann.annotationPageLabel,")
+    parts.append("      color: ann.annotationColor,")
+    parts.append("      dateAdded: ann.dateAdded,")
+    parts.append("      position: ann.annotationPosition,")
+    parts.append("      sortIndex: ann.annotationSortIndex")
+    parts.append("    });")
+    parts.append("  }")
+    parts.append("}")
+    parts.append("")
+    # Normalize function
+    parts.append("function normalize(s) {")
+    parts.append("  return s.replace(/[\\s.,;:!?'\"()\\[\\]{}]+$/g, '').replace(/^[\\s.,;:!?'\"()\\[\\]{}]+/g, '').trim();")
+    parts.append("}")
+    parts.append("")
+    # Suffix-prefix overlap detection
+    parts.append("function suffixPrefixOverlap(a, b) {")
+    parts.append("  var maxLen = Math.min(a.length, b.length);")
+    parts.append("  var best = 0;")
+    parts.append("  for (var len = 20; len <= maxLen; len++) {")
+    parts.append("    if (a.substring(a.length - len) === b.substring(0, len)) { best = len; }")
+    parts.append("  }")
+    parts.append("  return best;")
+    parts.append("}")
+    parts.append("")
+    # Group by page only (색상 무관하게 겹침 탐지)
+    parts.append("var groups = {};")
+    parts.append("for (var h of highlights) {")
+    parts.append("  var gk = h.page;")
+    parts.append("  if (!groups[gk]) groups[gk] = [];")
+    parts.append("  groups[gk].push(h);")
+    parts.append("}")
+    parts.append("")
+    # Build adjacency for overlaps
+    parts.append("var adj = {};")
+    parts.append("for (var gk in groups) {")
+    parts.append("  var arr = groups[gk];")
+    parts.append("  for (var i = 0; i < arr.length; i++) {")
+    parts.append("    for (var j = i + 1; j < arr.length; j++) {")
+    parts.append("      var a = arr[i], b = arr[j];")
+    parts.append("      var na = normalize(a.text), nb = normalize(b.text);")
+    parts.append("      var overlap = false;")
+    # Near-exact / containment: 색상 달라도 병합
+    parts.append("      if (na === nb) { overlap = true; }")
+    parts.append("      else if (na.includes(nb) || nb.includes(na)) { overlap = true; }")
+    # Suffix-prefix: 같은 색상일 때만 (다른 색상의 인접 하이라이트는 의도적)
+    parts.append("      else if (a.color === b.color && (suffixPrefixOverlap(na, nb) >= 20 || suffixPrefixOverlap(nb, na) >= 20)) { overlap = true; }")
+    parts.append("      if (overlap) {")
+    parts.append("        if (!adj[a.key]) adj[a.key] = [];")
+    parts.append("        if (!adj[b.key]) adj[b.key] = [];")
+    parts.append("        adj[a.key].push(b.key);")
+    parts.append("        adj[b.key].push(a.key);")
+    parts.append("      }")
+    parts.append("    }")
+    parts.append("  }")
+    parts.append("}")
+    parts.append("")
+    # BFS connected components
+    parts.append("var visited = {};")
+    parts.append("var clusters = [];")
+    parts.append("var keyMap = {};")
+    parts.append("for (var h of highlights) { keyMap[h.key] = h; }")
+    parts.append("for (var key in adj) {")
+    parts.append("  if (visited[key]) continue;")
+    parts.append("  var queue = [key];")
+    parts.append("  var component = [];")
+    parts.append("  visited[key] = true;")
+    parts.append("  while (queue.length > 0) {")
+    parts.append("    var cur = queue.shift();")
+    parts.append("    component.push(keyMap[cur]);")
+    parts.append("    if (adj[cur]) {")
+    parts.append("      for (var nb of adj[cur]) {")
+    parts.append("        if (!visited[nb]) {")
+    parts.append("          visited[nb] = true;")
+    parts.append("          queue.push(nb);")
+    parts.append("        }")
+    parts.append("      }")
+    parts.append("    }")
+    parts.append("  }")
+    parts.append("  if (component.length > 1) { clusters.push(component); }")
+    parts.append("}")
+    parts.append("")
+    parts.append("return JSON.stringify({clusters: clusters, total_clusters: clusters.length});")
+    return "\n".join(parts)
+
+
+def compute_merged_text(cluster):
+    """클러스터의 annotation들을 병합하여 (merged_text, merged_comment, merged_color, representative) 반환.
+
+    - 가장 긴 텍스트를 base로 시작
+    - 나머지를 containment/suffix-prefix로 순차 병합
+    - 코멘트: 비어있지 않은 고유 코멘트를 dateAdded 순으로 ' | ' 결합
+    - 색상: 가장 최근 annotation의 색상 채택 (사용자의 마지막 판단)
+    """
+    def _normalize(s):
+        return re.sub(r'[\s.,;:!?\'"()\[\]{}]+$', '', re.sub(r'^[\s.,;:!?\'"()\[\]{}]+', '', s)).strip()
+
+    def _suffix_prefix_overlap(a, b):
+        """a의 suffix와 b의 prefix가 겹치는 최대 길이 반환."""
+        max_len = min(len(a), len(b))
+        best = 0
+        for length in range(20, max_len + 1):
+            if a[-length:] == b[:length]:
+                best = length
+        return best
+
+    # 가장 긴 텍스트를 base로
+    sorted_by_len = sorted(cluster, key=lambda x: len(x['text']), reverse=True)
+    merged = sorted_by_len[0]['text']
+
+    for ann in sorted_by_len[1:]:
+        t = ann['text']
+        nm = _normalize(merged)
+        nt = _normalize(t)
+
+        # Containment: merged가 t를 포함하면 skip
+        if nt in nm:
+            continue
+
+        # Containment: t가 merged를 포함하면 교체
+        if nm in nt:
+            merged = t
+            continue
+
+        # Suffix-prefix: merged의 끝과 t의 시작이 겹침
+        overlap1 = _suffix_prefix_overlap(nm, nt)
+        overlap2 = _suffix_prefix_overlap(nt, nm)
+
+        if overlap1 >= 20:
+            # merged + t의 나머지
+            merged = merged + t[overlap1:]
+        elif overlap2 >= 20:
+            # t + merged의 나머지
+            merged = t + merged[overlap2:]
+        # else: 병합 불가, skip (가장 긴 텍스트 유지)
+
+    # 코멘트 병합: 비어있지 않은 고유 코멘트를 dateAdded 순
+    sorted_by_date = sorted(cluster, key=lambda x: x.get('dateAdded', ''))
+    comments = []
+    seen = set()
+    for ann in sorted_by_date:
+        c = ann.get('comment', '').strip()
+        if c and c not in seen:
+            seen.add(c)
+            comments.append(c)
+    merged_comment = ' | '.join(comments)
+
+    # 색상 선택: 가장 최근 annotation의 색상 (사용자의 마지막 판단)
+    merged_color = sorted_by_date[-1]['color']
+
+    # Representative: 가장 긴 텍스트를 가진 annotation
+    representative = sorted_by_len[0]
+
+    return merged, merged_comment, merged_color, representative
+
+
+def generate_merge_execute_js(item_key, merges):
+    """클러스터별 삭제+생성 JS 코드.
+
+    merges: list of {
+        'delete_keys': [key1, key2, ...],
+        'text': merged_text,
+        'comment': merged_comment,
+        'color': color,
+        'page': page_label,
+        'page_index': int,
+        'sort_index': str,
+        'position': dict (pageIndex + rects),
+    }
+    """
+    parts = []
+    parts.append(f"var item = await Zotero.Items.getByLibraryAndKeyAsync(Zotero.Libraries.userLibraryID, '{item_key}');")
+    parts.append("if (!item) { return 'ERROR: item not found'; }")
+    parts.append("var deleted = 0;")
+    parts.append("var created = 0;")
+    parts.append("var errors = [];")
+    parts.append("")
+
+    for i, m in enumerate(merges):
+        parts.append(f"// --- Cluster {i+1}: merge {len(m['delete_keys'])} annotations ---")
+        # Delete all annotations in this cluster
+        for key in m['delete_keys']:
+            parts.append("{")
+            parts.append(f"  var ann = await Zotero.Items.getByLibraryAndKeyAsync(Zotero.Libraries.userLibraryID, '{key}');")
+            parts.append(f"  if (ann && ann.parentID === item.id) {{")
+            parts.append(f"    await ann.eraseTx();")
+            parts.append(f"    deleted++;")
+            parts.append(f"  }} else {{")
+            parts.append(f"    errors.push('{key}');")
+            parts.append(f"  }}")
+            parts.append("}")
+
+        # Create merged annotation
+        position = json.dumps(m['position'])
+        parts.append("{")
+        parts.append(f'  var a = new Zotero.Item("annotation");')
+        parts.append(f"  a.libraryID = item.libraryID;")
+        parts.append(f"  a.parentID = item.id;")
+        parts.append(f'  a.annotationType = "highlight";')
+        parts.append(f'  a.annotationText = "{escape_js(m["text"])}";')
+        parts.append(f'  a.annotationColor = "{m["color"]}";')
+        parts.append(f'  a.annotationComment = "{escape_js(m["comment"])}";')
+        parts.append(f'  a.annotationPageLabel = "{m["page"]}";')
+        parts.append(f'  a.annotationSortIndex = "{m["sort_index"]}";')
+        parts.append(f"  a.annotationPosition = JSON.stringify({position});")
+        parts.append(f"  await a.saveTx();")
+        parts.append(f"  created++;")
+        parts.append("}")
+        parts.append("")
+
+    parts.append('var msg = "Merged: " + deleted + " deleted, " + created + " created";')
+    parts.append('if (errors.length > 0) { msg += ", not found: " + errors.join(", "); }')
+    parts.append("return msg;")
+    return "\n".join(parts)
+
+
 def generate_area_js(item_key, annotations):
     """영역(image) annotation 생성 JS 코드."""
     parts = []
@@ -334,6 +569,31 @@ def _run_js(js_code, token=None, clipboard=False, output=None):
     else:
         print("WARNING: 토큰을 찾을 수 없습니다. 클립보드 모드로 fallback.", file=sys.stderr)
         _copy_to_clipboard(js_code)
+
+
+def _run_js_return(js_code, token=None):
+    """JS 코드를 실행하고 결과를 문자열로 반환. Bridge 전용 (clipboard/output 미지원)."""
+    if not token:
+        token = discover_token()
+        if token:
+            print("토큰 자동 탐색 성공 (Zotero prefs.js)", file=sys.stderr)
+
+    if not token:
+        print("ERROR: 토큰을 찾을 수 없습니다. JS Bridge가 필요합니다.", file=sys.stderr)
+        return None
+
+    ping = ping_bridge()
+    if not ping:
+        print("ERROR: JS Bridge에 연결할 수 없습니다.", file=sys.stderr)
+        return None
+
+    ok, result = execute_via_bridge(js_code, token)
+    if ok:
+        result_text = result.get('result', '') if isinstance(result, dict) else str(result)
+        return result_text
+    else:
+        print(f"ERROR: 실행 실패 - {result}", file=sys.stderr)
+        return None
 
 
 def cmd_render_page(args):
@@ -518,6 +778,145 @@ def cmd_dedup(args):
     _run_js(js_code, token=args.token, clipboard=args.clipboard, output=args.output)
 
 
+def cmd_merge_overlaps(args):
+    """겹침 하이라이트 병합 서브커맨드.
+
+    반복적으로 겹침 탐지 → 병합을 수행 (최대 5회).
+    --dry-run이면 탐지 결과만 출력.
+    """
+    if not HAS_FITZ:
+        print("ERROR: PyMuPDF가 필요합니다. 설치: pip install PyMuPDF", file=sys.stderr)
+        sys.exit(1)
+
+    token = args.token or discover_token()
+    if token:
+        print("토큰 자동 탐색 성공 (Zotero prefs.js)", file=sys.stderr)
+
+    doc = fitz.open(args.pdf_path)
+    max_rounds = 5
+
+    for round_num in range(1, max_rounds + 1):
+        print(f"\n=== Round {round_num}: 겹침 탐지 중... ===", file=sys.stderr)
+
+        # 1. JS로 겹침 탐지
+        detect_js = generate_detect_overlaps_js(args.item_key)
+        result_text = _run_js_return(detect_js, token=token)
+        if result_text is None:
+            print("ERROR: 겹침 탐지 실패", file=sys.stderr)
+            doc.close()
+            sys.exit(1)
+
+        try:
+            result = json.loads(result_text)
+        except json.JSONDecodeError:
+            print(f"ERROR: JSON 파싱 실패: {result_text[:200]}", file=sys.stderr)
+            doc.close()
+            sys.exit(1)
+
+        if 'error' in result:
+            print(f"ERROR: {result['error']}", file=sys.stderr)
+            doc.close()
+            sys.exit(1)
+
+        clusters = result.get('clusters', [])
+        if not clusters:
+            print(f"겹침 없음. 완료.", file=sys.stderr)
+            print(f"No overlapping highlights found.")
+            break
+
+        total_annotations = sum(len(c) for c in clusters)
+        print(f"발견: {len(clusters)}개 클러스터 ({total_annotations}개 annotation)", file=sys.stderr)
+
+        # dry-run: 클러스터 정보 출력
+        for i, cluster in enumerate(clusters):
+            colors = set(a['color'] for a in cluster)
+            color_info = ', '.join(colors) if len(colors) > 1 else cluster[0]['color']
+            mixed_tag = " [MIXED COLORS]" if len(colors) > 1 else ""
+            print(f"\n--- Cluster {i+1} (page {cluster[0]['page']}, {color_info}){mixed_tag} ---", file=sys.stderr)
+            for ann in cluster:
+                text_preview = ann['text'][:80]
+                comment_info = f" [{ann['comment'][:30]}]" if ann.get('comment') else ""
+                print(f"  [{ann['key']}] ({ann['color']}) {text_preview}...{comment_info}", file=sys.stderr)
+
+        if args.dry_run:
+            # stdout에 JSON 결과 출력
+            print(json.dumps({
+                "clusters": len(clusters),
+                "total_annotations": total_annotations,
+                "details": [
+                    {
+                        "cluster": i + 1,
+                        "page": c[0]['page'],
+                        "color": c[0]['color'],
+                        "count": len(c),
+                        "texts": [a['text'][:80] for a in c],
+                        "keys": [a['key'] for a in c],
+                    }
+                    for i, c in enumerate(clusters)
+                ]
+            }, ensure_ascii=False, indent=2))
+            doc.close()
+            return
+
+        # 2. 각 클러스터에 대해 병합 계산
+        merges = []
+        for i, cluster in enumerate(clusters):
+            merged_text, merged_comment, merged_color, representative = compute_merged_text(cluster)
+            page = int(representative['page'])
+
+            # PDF에서 병합 텍스트의 좌표 찾기
+            rects, min_y = find_quote_rects(doc, merged_text, page)
+
+            # 실패 시 가장 긴 원본 텍스트로 재시도
+            if rects is None:
+                longest_text = max(cluster, key=lambda x: len(x['text']))['text']
+                rects, min_y = find_quote_rects(doc, longest_text, page)
+
+            # 그래도 실패 시 대표 annotation의 기존 position 사용
+            if rects is None:
+                try:
+                    pos = json.loads(representative.get('position', '{}'))
+                    rects = pos.get('rects', [[0, 0, 100, 10]])
+                    page_index = pos.get('pageIndex', page - 1)
+                    min_y = rects[0][1] if rects else 0
+                    print(f"  Cluster {i+1}: PDF 좌표 검색 실패, 기존 position 사용", file=sys.stderr)
+                except (json.JSONDecodeError, KeyError):
+                    print(f"  WARNING: Cluster {i+1}: position 파싱 실패, 스킵", file=sys.stderr)
+                    continue
+            else:
+                page_index = page - 1
+
+            sort_index = make_sort_index(page_index, min_y)
+
+            merges.append({
+                'delete_keys': [a['key'] for a in cluster],
+                'text': merged_text,
+                'comment': merged_comment,
+                'color': merged_color,
+                'page': representative['page'],
+                'page_index': page_index,
+                'sort_index': sort_index,
+                'position': {"pageIndex": page_index, "rects": rects},
+            })
+
+        if not merges:
+            print("병합할 클러스터가 없습니다.", file=sys.stderr)
+            break
+
+        # 3. JS로 삭제+생성 실행
+        merge_js = generate_merge_execute_js(args.item_key, merges)
+        result_text = _run_js_return(merge_js, token=token)
+        if result_text is None:
+            print("ERROR: 병합 실행 실패", file=sys.stderr)
+            doc.close()
+            sys.exit(1)
+
+        print(f"Round {round_num} 결과: {result_text}", file=sys.stderr)
+        print(result_text)
+
+    doc.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Zotero PDF 하이라이트 annotation 관리 도구")
     subparsers = parser.add_subparsers(dest="command")
@@ -558,6 +957,11 @@ def main():
     p_dedup = subparsers.add_parser("dedup", parents=[common], help="중복 annotation 탐지/제거")
     p_dedup.add_argument("--dry-run", action="store_true", help="삭제하지 않고 중복 목록만 출력")
 
+    # merge-overlaps 서브커맨드
+    p_merge = subparsers.add_parser("merge-overlaps", parents=[common], help="겹침 하이라이트 병합")
+    p_merge.add_argument("--pdf-path", required=True, help="PDF 파일 경로")
+    p_merge.add_argument("--dry-run", action="store_true", help="병합하지 않고 겹침 목록만 출력")
+
     args = parser.parse_args()
 
     if args.command == "render-page":
@@ -570,6 +974,8 @@ def main():
         cmd_delete(args)
     elif args.command == "dedup":
         cmd_dedup(args)
+    elif args.command == "merge-overlaps":
+        cmd_merge_overlaps(args)
     else:
         parser.print_help()
         sys.exit(1)

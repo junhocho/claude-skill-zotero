@@ -529,17 +529,17 @@ def search_by_author(author: str) -> list:
     Supports formats:
     - "Levine" - family name only
     - "Sergey" - given name only
-    - "Cho, Junho" or "Junho Cho" - full name
+    - "Last, First" or "First Last" - full name
     """
     all_items = get_all_items()
     author_lower = author.lower().strip()
 
-    # "Cho, Junho" 형식 처리
+    # "Last, First" 형식 처리
     if "," in author_lower:
         parts = [p.strip() for p in author_lower.split(",")]
         search_family = parts[0]
         search_given = parts[1] if len(parts) > 1 else ""
-    # "Junho Cho" 형식 처리 (2단어)
+    # "First Last" 형식 처리 (2단어)
     elif " " in author_lower:
         parts = author_lower.split()
         # 마지막 단어를 family로 추정
